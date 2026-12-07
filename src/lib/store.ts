@@ -82,19 +82,22 @@ function findRestRedisConfig(): { url: string; token: string } | null {
     if (url && token) return { url, token };
   }
 
-  // Also support custom Vercel Storage prefixes (e.g. MYPREFIX_KV_REST_API_URL / MYPREFIX_UPSTASH_REDIS_REST_URL)
+  // Catch any custom-prefixed Vercel Storage / Upstash REST variable pairs
   for (const [key, value] of Object.entries(process.env)) {
-    if (!value) continue;
-    if (key.endsWith("_REST_API_URL")) {
-      const tokenKey = key.replace(/_REST_API_URL$/, "_REST_API_TOKEN");
-      const token = process.env[tokenKey];
-      if (token) return { url: value, token };
-    }
-    if (key.endsWith("_REDIS_REST_URL")) {
-      const tokenKey = key.replace(/_REDIS_REST_URL$/, "_REDIS_REST_TOKEN");
-      const token = process.env[tokenKey];
-      if (token) return { url: value, token };
-    }
+    if (!value || !value.startsWith("https://")) continue;
+    if (!key.endsWith("_URL")) continue;
+
+    const looksLikeRedisRest =
+      key.endsWith("_REST_API_URL") ||
+      key.endsWith("_REST_URL") ||
+      value.includes("upstash.io") ||
+      /redis|kv|upstash/i.test(key);
+
+    if (!looksLikeRedisRest) continue;
+
+    const tokenKey = key.replace(/_URL$/, "_TOKEN");
+    const token = process.env[tokenKey];
+    if (token) return { url: value, token };
   }
 
   return null;
@@ -104,17 +107,29 @@ function findRedisUrl(): string | null {
   if (process.env.REDIS_URL) return process.env.REDIS_URL;
   if (process.env.KV_URL) return process.env.KV_URL;
 
-  for (const [key, value] of Object.entries(process.env)) {
+  // Catch any Vercel Redis / Redis Cloud / custom-prefixed redis(s):// connection URL
+  for (const [, value] of Object.entries(process.env)) {
     if (!value) continue;
-    if (
-      (key.endsWith("_REDIS_URL") || key.endsWith("_KV_URL")) &&
-      (value.startsWith("redis://") || value.startsWith("rediss://"))
-    ) {
+    if (value.startsWith("redis://") || value.startsWith("rediss://")) {
       return value;
     }
   }
 
   return null;
+}
+
+function listDetectedRedisEnvKeys(): string[] {
+  return Object.entries(process.env)
+    .filter(
+      ([key, value]) =>
+        Boolean(value) &&
+        (/redis|kv|upstash/i.test(key) ||
+          value?.startsWith("redis://") ||
+          value?.startsWith("rediss://") ||
+          value?.includes("upstash.io"))
+    )
+    .map(([key]) => key)
+    .sort();
 }
 
 function getRedisClient(): RedisAdapter | null {
@@ -175,9 +190,13 @@ export async function checkStorageHealth(): Promise<{
   ok: boolean;
   storage: StorageMode;
   isVercel: boolean;
+  vercelEnv: string | null;
+  detectedEnvKeys: string[];
   error?: string;
 }> {
   const isVercel = Boolean(process.env.VERCEL);
+  const vercelEnv = process.env.VERCEL_ENV ?? null;
+  const detectedEnvKeys = listDetectedRedisEnvKeys();
   const redis = getRedisClient();
 
   if (!redis) {
@@ -186,21 +205,25 @@ export async function checkStorageHealth(): Promise<{
         ok: false,
         storage: "memory",
         isVercel,
+        vercelEnv,
+        detectedEnvKeys,
         error:
-          "No Redis environment variables detected on Vercel. Connect Upstash for Redis or Redis in Vercel Storage and redeploy.",
+          "No Redis environment variables detected in this Vercel deployment. Check Settings → Environment Variables to confirm your Redis variables are enabled for this environment (Production/Preview), then Redeploy.",
       };
     }
-    return { ok: true, storage: "memory", isVercel };
+    return { ok: true, storage: "memory", isVercel, vercelEnv, detectedEnvKeys };
   }
 
   try {
     await redis.ping();
-    return { ok: true, storage: redis.mode, isVercel };
+    return { ok: true, storage: redis.mode, isVercel, vercelEnv, detectedEnvKeys };
   } catch (err) {
     return {
       ok: false,
       storage: redis.mode,
       isVercel,
+      vercelEnv,
+      detectedEnvKeys,
       error: err instanceof Error ? err.message : "Redis ping failed",
     };
   }
