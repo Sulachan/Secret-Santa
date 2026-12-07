@@ -25,6 +25,7 @@ import {
 import type { RoomStateResponse } from "@/lib/types";
 
 const POLL_INTERVAL_MS = 1500;
+const NOT_FOUND_GRACE_MS = 60_000; // Wait at least 1 minute before showing "Room Not Found"
 
 export default function RoomPage() {
   const params = useParams<{ code: string }>();
@@ -45,9 +46,11 @@ export default function RoomPage() {
   const [removingId, setRemovingId] = useState<string | null>(null);
 
   const sessionRef = useRef<RoomSession>({});
+  const notFoundSinceRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!roomCode) return;
+    notFoundSinceRef.current = null;
     const loaded = loadRoomSession(roomCode);
     sessionRef.current = loaded;
     setSessionReady(true);
@@ -63,15 +66,22 @@ export default function RoomPage() {
       });
 
       if (response.status === 404) {
-        const data = (await response.json().catch(() => ({}))) as { error?: string };
-        setNotFoundError(data.error || "Room not found.");
-        setRoom(null);
+        if (notFoundSinceRef.current === null) {
+          notFoundSinceRef.current = Date.now();
+        }
+        const elapsed = Date.now() - notFoundSinceRef.current;
+        if (elapsed >= NOT_FOUND_GRACE_MS) {
+          const data = (await response.json().catch(() => ({}))) as { error?: string };
+          setNotFoundError(data.error || "Room not found.");
+          setRoom(null);
+        }
         return;
       }
 
       if (!response.ok) return;
 
       const data = (await response.json()) as RoomStateResponse;
+      notFoundSinceRef.current = null;
       setNotFoundError(null);
       setRoom(data);
     } catch {
@@ -85,8 +95,8 @@ export default function RoomPage() {
 
     fetchRoomState();
 
-    // Stop polling once drafted and we have the final state
-    if (room?.status === "drafted") return;
+    // Stop polling once drafted or after the 1-minute not-found timeout
+    if (room?.status === "drafted" || notFoundError) return;
 
     const timer = window.setInterval(() => {
       if (!document.hidden) {
@@ -106,7 +116,7 @@ export default function RoomPage() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [sessionReady, roomCode, room?.status, fetchRoomState]);
+  }, [sessionReady, roomCode, room?.status, notFoundError, fetchRoomState]);
 
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -249,13 +259,26 @@ export default function RoomPage() {
             {notFoundError || "This Secret Santa link may have expired."}
           </p>
         </div>
-        <Link
-          href="/"
-          className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
-        >
-          <Home className="w-4 h-4" />
-          <span>Back to Home</span>
-        </Link>
+        <div className="w-full flex flex-col gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              notFoundSinceRef.current = null;
+              setNotFoundError(null);
+              fetchRoomState();
+            }}
+            className="btn-gold w-full min-h-[52px] rounded-2xl px-6 text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <span>Try Again</span>
+          </button>
+          <Link
+            href="/"
+            className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
+          >
+            <Home className="w-4 h-4" />
+            <span>Back to Home</span>
+          </Link>
+        </div>
       </section>
     );
   }
@@ -671,13 +694,26 @@ export default function RoomPage() {
             All {room.targetCount} spots in this Secret Santa have been taken.
           </p>
         </div>
-        <Link
-          href="/"
-          className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
-        >
-          <Home className="w-4 h-4" />
-          <span>Back to Home</span>
-        </Link>
+        <div className="w-full flex flex-col gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              notFoundSinceRef.current = null;
+              setNotFoundError(null);
+              fetchRoomState();
+            }}
+            className="btn-gold w-full min-h-[52px] rounded-2xl px-6 text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <span>Try Again</span>
+          </button>
+          <Link
+            href="/"
+            className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
+          >
+            <Home className="w-4 h-4" />
+            <span>Back to Home</span>
+          </Link>
+        </div>
       </section>
     );
   }

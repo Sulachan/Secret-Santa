@@ -1,7 +1,8 @@
 import { randomBytes, randomInt } from "crypto";
 import fs from "fs";
 import path from "path";
-import { Redis } from "@upstash/redis";
+import { Redis as UpstashRedis } from "@upstash/redis";
+import IoRedis from "ioredis";
 import { generateDerangement } from "./derangement";
 import type { Participant, Room, RoomStateResponse } from "./types";
 
@@ -54,24 +55,59 @@ export function sanitizeName(raw: string): string {
   return cleaned;
 }
 
-function getRedisClient(): Redis | null {
-  const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
-  if (!url || !token) {
-    return null;
-  }
-  return new Redis({ url, token });
-}
-
-function roomKey(code: string): string {
-  return `secret-santa:room:${code}`;
+interface RedisAdapter {
+  get(key: string): Promise<unknown>;
+  setNxEx(key: string, value: string, ttlSeconds: number): Promise<boolean>;
+  eval(script: string, keys: string[], args: string[]): Promise<unknown>;
 }
 
 // Local development / fallback store persisted across Next.js HMR reloads
 const globalForStore = globalThis as unknown as {
   __secretSantaRooms?: Map<string, Room>;
   __secretSantaLoaded?: boolean;
+  __secretSantaIoRedis?: IoRedis;
 };
+
+function getRedisClient(): RedisAdapter | null {
+  const restUrl = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
+  const restToken = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
+  if (restUrl && restToken) {
+    const client = new UpstashRedis({ url: restUrl, token: restToken });
+    return {
+      get: (key) => client.get(key),
+      setNxEx: async (key, value, ttlSeconds) => {
+        const res = await client.set(key, value, { ex: ttlSeconds, nx: true });
+        return res === "OK";
+      },
+      eval: (script, keys, args) => client.eval(script, keys, args),
+    };
+  }
+
+  const redisUrl = process.env.REDIS_URL;
+  if (redisUrl) {
+    if (!globalForStore.__secretSantaIoRedis) {
+      globalForStore.__secretSantaIoRedis = new IoRedis(redisUrl, {
+        maxRetriesPerRequest: 2,
+        enableReadyCheck: false,
+      });
+    }
+    const client = globalForStore.__secretSantaIoRedis;
+    return {
+      get: (key) => client.get(key),
+      setNxEx: async (key, value, ttlSeconds) => {
+        const res = await client.set(key, value, "EX", ttlSeconds, "NX");
+        return res === "OK";
+      },
+      eval: (script, keys, args) => client.eval(script, keys.length, ...keys, ...args),
+    };
+  }
+
+  return null;
+}
+
+function roomKey(code: string): string {
+  return `secret-santa:room:${code}`;
+}
 
 function getLocalFilePath(): string {
   if (process.env.VERCEL) {
@@ -314,11 +350,8 @@ export async function createRoom(options: {
     };
 
     if (redis) {
-      const result = await redis.set(roomKey(code), JSON.stringify(room), {
-        ex: ROOM_TTL_SECONDS,
-        nx: true,
-      });
-      if (result === "OK") {
+      const created = await redis.setNxEx(roomKey(code), JSON.stringify(room), ROOM_TTL_SECONDS);
+      if (created) {
         return { room, hostToken, participant: hostParticipant };
       }
     } else {

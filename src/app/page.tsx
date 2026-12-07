@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, Gift, Minus, Plus, QrCode, Sparkles, Users } from "lucide-react";
+import { ArrowLeft, Gift, Minus, Plus, QrCode, Users } from "lucide-react";
 import { saveRoomSession } from "@/lib/client-session";
 
 const MIN_PEOPLE = 2;
@@ -84,11 +84,6 @@ export default function HomePage() {
 
         {/* Title & subtitle */}
         <div className="space-y-2.5">
-          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.24em] uppercase text-[#f3d58d]/90">
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Holiday Gift Exchange</span>
-            <Sparkles className="w-3.5 h-3.5" />
-          </div>
           <h1 className="font-display text-4xl sm:text-[42px] font-bold tracking-tight text-[#fdf8ee] leading-[1.08]">
             Secret Santa
           </h1>
