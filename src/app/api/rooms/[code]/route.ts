@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getRoom, serializeRoomState } from "@/lib/store";
+import { getRoom, RoomError, serializeRoomState } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
@@ -27,10 +27,16 @@ export async function GET(
       headers: { "Cache-Control": "no-store" },
     });
   } catch (err) {
+    if (err instanceof RoomError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: err.status, headers: { "Cache-Control": "no-store" } }
+      );
+    }
     console.error("GET /api/rooms/[code] failed:", err);
     return NextResponse.json(
       { error: "Failed to load room." },
-      { status: 500 }
+      { status: 500, headers: { "Cache-Control": "no-store" } }
     );
   }
 }

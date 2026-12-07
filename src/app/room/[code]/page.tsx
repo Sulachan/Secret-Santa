@@ -34,6 +34,7 @@ export default function RoomPage() {
   const [sessionReady, setSessionReady] = useState(false);
   const [room, setRoom] = useState<RoomStateResponse | null>(null);
   const [notFoundError, setNotFoundError] = useState<string | null>(null);
+  const [serverError, setServerError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Join form state (used by guests scanning QR, or host if joining later)
@@ -47,10 +48,12 @@ export default function RoomPage() {
 
   const sessionRef = useRef<RoomSession>({});
   const notFoundSinceRef = useRef<number | null>(null);
+  const roomLoadedRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!roomCode) return;
     notFoundSinceRef.current = null;
+    roomLoadedRef.current = false;
     const loaded = loadRoomSession(roomCode);
     sessionRef.current = loaded;
     setSessionReady(true);
@@ -78,11 +81,19 @@ export default function RoomPage() {
         return;
       }
 
-      if (!response.ok) return;
+      if (!response.ok) {
+        const data = (await response.json().catch(() => ({}))) as { error?: string };
+        if (response.status === 503 || !roomLoadedRef.current) {
+          setServerError(data.error || "Unable to connect to the server. Please try again.");
+        }
+        return;
+      }
 
       const data = (await response.json()) as RoomStateResponse;
       notFoundSinceRef.current = null;
+      roomLoadedRef.current = true;
       setNotFoundError(null);
+      setServerError(null);
       setRoom(data);
     } catch {
       // Transient network hiccup on mobile — next poll will recover
@@ -95,8 +106,8 @@ export default function RoomPage() {
 
     fetchRoomState();
 
-    // Stop polling once drafted or after the 1-minute not-found timeout
-    if (room?.status === "drafted" || notFoundError) return;
+    // Stop polling once drafted, timed out, or blocked by a server config error
+    if (room?.status === "drafted" || notFoundError || serverError) return;
 
     const timer = window.setInterval(() => {
       if (!document.hidden) {
@@ -116,7 +127,7 @@ export default function RoomPage() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [sessionReady, roomCode, room?.status, notFoundError, fetchRoomState]);
+  }, [sessionReady, roomCode, room?.status, notFoundError, serverError, fetchRoomState]);
 
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -233,6 +244,43 @@ export default function RoomPage() {
       setIsDrafting(false);
     }
   };
+
+  // Server / storage configuration error state (e.g. Redis not connected on Vercel)
+  if (serverError && !room) {
+    return (
+      <section className="glass-card rounded-[32px] p-8 text-center flex flex-col items-center gap-5">
+        <div className="w-14 h-14 rounded-full bg-[#b91c2c]/25 border border-[#f87171]/35 flex items-center justify-center">
+          <Gift className="w-7 h-7 text-[#f3d58d]" />
+        </div>
+        <div className="space-y-1.5">
+          <h1 className="font-display text-2xl font-bold text-[#fdf8ee]">
+            Connection Error
+          </h1>
+          <p className="text-sm text-[#b6cfc2] leading-relaxed">{serverError}</p>
+        </div>
+        <div className="w-full flex flex-col gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setServerError(null);
+              notFoundSinceRef.current = null;
+              fetchRoomState();
+            }}
+            className="btn-gold w-full min-h-[52px] rounded-2xl px-6 text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <span>Try Again</span>
+          </button>
+          <Link
+            href="/"
+            className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
+          >
+            <Home className="w-4 h-4" />
+            <span>Back to Home</span>
+          </Link>
+        </div>
+      </section>
+    );
+  }
 
   // Loading state
   if (!sessionReady || (!room && !notFoundError)) {

@@ -55,10 +55,14 @@ export function sanitizeName(raw: string): string {
   return cleaned;
 }
 
+export type StorageMode = "upstash-rest" | "redis-url" | "memory";
+
 interface RedisAdapter {
+  mode: Exclude<StorageMode, "memory">;
   get(key: string): Promise<unknown>;
   setNxEx(key: string, value: string, ttlSeconds: number): Promise<boolean>;
   eval(script: string, keys: string[], args: string[]): Promise<unknown>;
+  ping(): Promise<string>;
 }
 
 // Local development / fallback store persisted across Next.js HMR reloads
@@ -68,41 +72,138 @@ const globalForStore = globalThis as unknown as {
   __secretSantaIoRedis?: IoRedis;
 };
 
+function findRestRedisConfig(): { url: string; token: string } | null {
+  const directPairs: Array<[string | undefined, string | undefined]> = [
+    [process.env.UPSTASH_REDIS_REST_URL, process.env.UPSTASH_REDIS_REST_TOKEN],
+    [process.env.KV_REST_API_URL, process.env.KV_REST_API_TOKEN],
+  ];
+
+  for (const [url, token] of directPairs) {
+    if (url && token) return { url, token };
+  }
+
+  // Also support custom Vercel Storage prefixes (e.g. MYPREFIX_KV_REST_API_URL / MYPREFIX_UPSTASH_REDIS_REST_URL)
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!value) continue;
+    if (key.endsWith("_REST_API_URL")) {
+      const tokenKey = key.replace(/_REST_API_URL$/, "_REST_API_TOKEN");
+      const token = process.env[tokenKey];
+      if (token) return { url: value, token };
+    }
+    if (key.endsWith("_REDIS_REST_URL")) {
+      const tokenKey = key.replace(/_REDIS_REST_URL$/, "_REDIS_REST_TOKEN");
+      const token = process.env[tokenKey];
+      if (token) return { url: value, token };
+    }
+  }
+
+  return null;
+}
+
+function findRedisUrl(): string | null {
+  if (process.env.REDIS_URL) return process.env.REDIS_URL;
+  if (process.env.KV_URL) return process.env.KV_URL;
+
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!value) continue;
+    if (
+      (key.endsWith("_REDIS_URL") || key.endsWith("_KV_URL")) &&
+      (value.startsWith("redis://") || value.startsWith("rediss://"))
+    ) {
+      return value;
+    }
+  }
+
+  return null;
+}
+
 function getRedisClient(): RedisAdapter | null {
-  const restUrl = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
-  const restToken = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
-  if (restUrl && restToken) {
-    const client = new UpstashRedis({ url: restUrl, token: restToken });
+  const restConfig = findRestRedisConfig();
+  if (restConfig) {
+    const client = new UpstashRedis({ url: restConfig.url, token: restConfig.token });
     return {
+      mode: "upstash-rest",
       get: (key) => client.get(key),
       setNxEx: async (key, value, ttlSeconds) => {
         const res = await client.set(key, value, { ex: ttlSeconds, nx: true });
         return res === "OK";
       },
       eval: (script, keys, args) => client.eval(script, keys, args),
+      ping: async () => String(await client.ping()),
     };
   }
 
-  const redisUrl = process.env.REDIS_URL;
+  const redisUrl = findRedisUrl();
   if (redisUrl) {
     if (!globalForStore.__secretSantaIoRedis) {
-      globalForStore.__secretSantaIoRedis = new IoRedis(redisUrl, {
+      const client = new IoRedis(redisUrl, {
         maxRetriesPerRequest: 2,
         enableReadyCheck: false,
+        connectTimeout: 8000,
       });
+      client.on("error", (err) => {
+        console.error("ioredis connection error:", err.message);
+      });
+      globalForStore.__secretSantaIoRedis = client;
     }
     const client = globalForStore.__secretSantaIoRedis;
     return {
+      mode: "redis-url",
       get: (key) => client.get(key),
       setNxEx: async (key, value, ttlSeconds) => {
         const res = await client.set(key, value, "EX", ttlSeconds, "NX");
         return res === "OK";
       },
       eval: (script, keys, args) => client.eval(script, keys.length, ...keys, ...args),
+      ping: () => client.ping(),
     };
   }
 
   return null;
+}
+
+function requireSharedStorageOnVercel(redis: RedisAdapter | null): void {
+  if (!redis && process.env.VERCEL) {
+    throw new RoomError(
+      "Redis storage is not connected on Vercel yet. Open your Vercel project → Storage → Create Database → Upstash for Redis (or Redis), connect it to this project, and click Redeploy.",
+      503
+    );
+  }
+}
+
+export async function checkStorageHealth(): Promise<{
+  ok: boolean;
+  storage: StorageMode;
+  isVercel: boolean;
+  error?: string;
+}> {
+  const isVercel = Boolean(process.env.VERCEL);
+  const redis = getRedisClient();
+
+  if (!redis) {
+    if (isVercel) {
+      return {
+        ok: false,
+        storage: "memory",
+        isVercel,
+        error:
+          "No Redis environment variables detected on Vercel. Connect Upstash for Redis or Redis in Vercel Storage and redeploy.",
+      };
+    }
+    return { ok: true, storage: "memory", isVercel };
+  }
+
+  try {
+    await redis.ping();
+    return { ok: true, storage: redis.mode, isVercel };
+  } catch (err) {
+    return {
+      ok: false,
+      storage: redis.mode,
+      isVercel,
+      error: err instanceof Error ? err.message : "Redis ping failed",
+    };
+  }
 }
 
 function roomKey(code: string): string {
@@ -291,6 +392,7 @@ function parseRedisRoom(raw: unknown): Room | null {
 export async function getRoom(code: string): Promise<Room | null> {
   const normalized = normalizeRoomCode(code);
   const redis = getRedisClient();
+  requireSharedStorageOnVercel(redis);
 
   if (redis) {
     const raw = await redis.get(roomKey(normalized));
@@ -335,6 +437,7 @@ export async function createRoom(options: {
   }
 
   const redis = getRedisClient();
+  requireSharedStorageOnVercel(redis);
 
   for (let attempt = 0; attempt < 10; attempt++) {
     const code = generateRoomCode();
@@ -378,6 +481,7 @@ export async function joinRoom(options: {
   const normalized = normalizeRoomCode(options.code);
   const cleanedName = sanitizeName(options.name);
   const redis = getRedisClient();
+  requireSharedStorageOnVercel(redis);
 
   if (redis) {
     const existing = await getRoom(normalized);
@@ -456,6 +560,7 @@ export async function removeParticipant(options: {
   }
 
   const redis = getRedisClient();
+  requireSharedStorageOnVercel(redis);
 
   if (redis) {
     const evalResult = await redis.eval(
@@ -509,6 +614,7 @@ export async function draftRoom(options: {
   }
 
   const redis = getRedisClient();
+  requireSharedStorageOnVercel(redis);
 
   if (redis) {
     const room = await getRoom(normalized);
