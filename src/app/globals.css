@@ -1,0 +1,201 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-display: var(--font-display), Georgia, serif;
+  --font-sans: var(--font-sans), system-ui, -apple-system, sans-serif;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  min-height: 100%;
+  overflow-x: hidden;
+  touch-action: manipulation;
+}
+
+/* Rich midnight pine & candlelight Christmas backdrop */
+.festive-bg {
+  background:
+    radial-gradient(ellipse 80% 50% at 50% -10%, rgba(235, 195, 108, 0.2), transparent 65%),
+    radial-gradient(ellipse 70% 55% at 85% 95%, rgba(168, 28, 44, 0.22), transparent 65%),
+    radial-gradient(ellipse 65% 50% at 15% 85%, rgba(22, 92, 64, 0.3), transparent 65%),
+    linear-gradient(180deg, #06130e 0%, #0b2219 48%, #121018 100%);
+}
+
+/* Frosted festive glass panel */
+.glass-card {
+  background: linear-gradient(
+    165deg,
+    rgba(16, 43, 33, 0.82) 0%,
+    rgba(10, 26, 20, 0.9) 100%
+  );
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(243, 213, 141, 0.22);
+  box-shadow:
+    0 24px 56px -14px rgba(0, 0, 0, 0.65),
+    inset 0 1px 0 rgba(255, 245, 220, 0.14);
+}
+
+/* Tactile festive crimson button */
+.btn-festive {
+  background: linear-gradient(180deg, #d12639 0%, #a31626 100%);
+  box-shadow:
+    0 12px 28px -8px rgba(185, 28, 44, 0.65),
+    inset 0 1px 0 rgba(255, 232, 200, 0.35),
+    0 0 0 1px rgba(243, 213, 141, 0.28);
+  transition: transform 140ms ease, filter 140ms ease, box-shadow 140ms ease;
+}
+
+.btn-festive:hover:not(:disabled) {
+  filter: brightness(1.07);
+}
+
+.btn-festive:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-festive:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Tactile gold CTA button */
+.btn-gold {
+  background: linear-gradient(180deg, #f5d88f 0%, #d4a446 100%);
+  color: #1c1208;
+  box-shadow:
+    0 12px 28px -8px rgba(212, 164, 70, 0.55),
+    inset 0 1px 0 rgba(255, 252, 240, 0.65);
+  transition: transform 140ms ease, filter 140ms ease;
+}
+
+.btn-gold:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.btn-gold:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.btn-gold:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Custom mobile-friendly Christmas slider ("cursor") */
+input[type="range"].santa-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 12px;
+  border-radius: 9999px;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].santa-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 35% 30%, #fff6dc 0%, #f3d07c 45%, #c79332 100%);
+  border: 3px solid #fdf8ee;
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.5),
+    0 0 0 4px rgba(243, 213, 141, 0.18);
+  cursor: grab;
+  transition: transform 140ms ease;
+}
+
+input[type="range"].santa-slider::-webkit-slider-thumb:active {
+  cursor: grabbing;
+  transform: scale(1.12);
+}
+
+input[type="range"].santa-slider::-moz-range-thumb {
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 35% 30%, #fff6dc 0%, #f3d07c 45%, #c79332 100%);
+  border: 3px solid #fdf8ee;
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.5),
+    0 0 0 4px rgba(243, 213, 141, 0.18);
+  cursor: grab;
+  transition: transform 140ms ease;
+}
+
+/* 3D Flip Card utilities */
+.flip-perspective {
+  perspective: 1200px;
+}
+
+.flip-card-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.flip-card-inner.is-flipped {
+  transform: rotateY(180deg);
+}
+
+.flip-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.flip-face-back {
+  transform: rotateY(180deg);
+}
+
+@keyframes floatSlow {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+.animate-float-slow {
+  animation: floatSlow 4.2s ease-in-out infinite;
+}
+
+@keyframes sparklePop {
+  0% {
+    opacity: 0;
+    transform: scale(0.4) translateY(6px);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15) translateY(-4px);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.8) translateY(-16px);
+  }
+}
+
+.animate-sparkle {
+  animation: sparklePop 1.4s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-float-slow {
+    animation: none;
+  }
+  .flip-card-inner {
+    transition-duration: 200ms;
+  }
+}
