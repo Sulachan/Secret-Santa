@@ -1,4 +1,24 @@
-import { randomInt } from "crypto";
+/**
+ * Cryptographically unbiased random integer in [0, maxExclusive) using Web Crypto.
+ * Works natively in both mobile browsers and Node.js.
+ */
+export function cryptoRandomInt(maxExclusive: number): number {
+  if (!Number.isInteger(maxExclusive) || maxExclusive <= 0) {
+    throw new Error("maxExclusive must be a positive integer.");
+  }
+  if (maxExclusive === 1) return 0;
+
+  const uint32Max = 0x100000000;
+  const limit = uint32Max - (uint32Max % maxExclusive);
+  const buffer = new Uint32Array(1);
+
+  while (true) {
+    globalThis.crypto.getRandomValues(buffer);
+    if (buffer[0] < limit) {
+      return buffer[0] % maxExclusive;
+    }
+  }
+}
 
 /**
  * Generates a uniformly random derangement of the given participant IDs:
@@ -24,7 +44,7 @@ export function generateDerangement(participantIds: string[]): Record<string, st
   for (let attempt = 0; attempt < 128; attempt++) {
     const candidate = [...participantIds];
     for (let i = n - 1; i > 0; i--) {
-      const j = randomInt(i + 1);
+      const j = cryptoRandomInt(i + 1);
       [candidate[i], candidate[j]] = [candidate[j], candidate[i]];
     }
 
@@ -46,7 +66,7 @@ export function generateDerangement(participantIds: string[]): Record<string, st
   if (!receivers) {
     const candidate = [...participantIds];
     for (let i = n - 1; i > 0; i--) {
-      const j = randomInt(i); // strictly less than i
+      const j = cryptoRandomInt(i);
       [candidate[i], candidate[j]] = [candidate[j], candidate[i]];
     }
     receivers = candidate;

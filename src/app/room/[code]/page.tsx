@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
+import type Peer from "peerjs";
+import type { DataConnection } from "peerjs";
 import {
   CheckCircle2,
   Crown,
@@ -12,124 +14,538 @@ import {
   Sparkles,
   UserPlus,
   Users,
+  Wifi,
   X,
 } from "lucide-react";
 import { FlipRevealCard } from "@/components/FlipRevealCard";
 import { QrCodeCard } from "@/components/QrCodeCard";
 import {
-  buildAuthHeaders,
-  loadRoomSession,
-  saveRoomSession,
-  type RoomSession,
+  loadGuestSession,
+  loadHostRoom,
+  saveGuestSession,
+  saveHostRoom,
+  type GuestSession,
 } from "@/lib/client-session";
-import type { RoomStateResponse } from "@/lib/types";
+import {
+  PEER_RTC_CONFIG,
+  type GuestMessage,
+  type HostMessage,
+} from "@/lib/p2p-protocol";
+import {
+  addParticipantToRoom,
+  draftLocalRoom,
+  hostPeerIdForCode,
+  removeParticipantFromRoom,
+  RoomEngineError,
+  serializeRoomForViewer,
+} from "@/lib/room-engine";
+import type { Room, RoomStateResponse } from "@/lib/types";
 
-const POLL_INTERVAL_MS = 1500;
-const NOT_FOUND_GRACE_MS = 60_000; // Wait at least 1 minute before showing "Room Not Found"
+const CONNECT_GRACE_MS = 60_000; // Wait at least 1 minute before showing "Room Not Found"
+const RETRY_INTERVAL_MS = 2500;
+const HEARTBEAT_INTERVAL_MS = 10_000;
+
+interface GuestConnectionMeta {
+  participantToken?: string;
+}
 
 export default function RoomPage() {
   const params = useParams<{ code: string }>();
   const roomCode = (params?.code ?? "").toUpperCase();
 
-  const [sessionReady, setSessionReady] = useState(false);
+  const [role, setRole] = useState<"loading" | "host" | "guest">("loading");
   const [room, setRoom] = useState<RoomStateResponse | null>(null);
+  const [hostPeerOnline, setHostPeerOnline] = useState(false);
+  const [guestConnected, setGuestConnected] = useState(false);
   const [notFoundError, setNotFoundError] = useState<string | null>(null);
-  const [serverError, setServerError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [retryTrigger, setRetryTrigger] = useState(0);
 
-  // Join form state (used by guests scanning QR, or host if joining later)
+  // Join form state (guests scanning QR, or host joining later)
   const [joinName, setJoinName] = useState("");
   const [isJoining, setIsJoining] = useState(false);
   const [showHostSelfJoin, setShowHostSelfJoin] = useState(false);
 
-  // Draft & remove loading states
+  // Draft & remove UI states
   const [isDrafting, setIsDrafting] = useState(false);
-  const [removingId, setRemovingId] = useState<string | null>(null);
 
-  const sessionRef = useRef<RoomSession>({});
-  const notFoundSinceRef = useRef<number | null>(null);
-  const roomLoadedRef = useRef<boolean>(false);
+  // Host-side authoritative refs
+  const hostRoomRef = useRef<Room | null>(null);
+  const hostGuestSessionRef = useRef<GuestSession>({});
+  const hostConnectionsRef = useRef<Map<DataConnection, GuestConnectionMeta>>(new Map());
 
+  // Guest-side refs
+  const guestSessionRef = useRef<GuestSession>({});
+  const guestConnRef = useRef<DataConnection | null>(null);
+
+  const sendToGuest = useCallback((conn: DataConnection, msg: HostMessage) => {
+    if (conn.open) {
+      try {
+        conn.send(msg);
+      } catch {
+        // Connection dropped mid-send; guest will reconnect
+      }
+    }
+  }, []);
+
+  const broadcastFromHost = useCallback(
+    (updatedRoom: Room) => {
+      hostRoomRef.current = updatedRoom;
+      saveHostRoom(updatedRoom);
+
+      // Update Host's own UI immediately
+      const hostView = serializeRoomForViewer(updatedRoom, {
+        isHost: true,
+        participantToken: hostGuestSessionRef.current.participantToken ?? null,
+      });
+      setRoom(hostView);
+
+      // Send personalized state to every connected guest
+      for (const [conn, meta] of hostConnectionsRef.current.entries()) {
+        if (!conn.open) continue;
+        const guestView = serializeRoomForViewer(updatedRoom, {
+          isHost: false,
+          participantToken: meta.participantToken ?? null,
+        });
+        sendToGuest(conn, { type: "state", state: guestView });
+      }
+    },
+    [sendToGuest]
+  );
+
+  // Determine whether this device is the Host or a Guest
   useEffect(() => {
     if (!roomCode) return;
-    notFoundSinceRef.current = null;
-    roomLoadedRef.current = false;
-    const loaded = loadRoomSession(roomCode);
-    sessionRef.current = loaded;
-    setSessionReady(true);
+
+    const existingHostRoom = loadHostRoom(roomCode);
+    const savedGuest = loadGuestSession(roomCode);
+
+    if (existingHostRoom) {
+      hostRoomRef.current = existingHostRoom;
+      hostGuestSessionRef.current = savedGuest;
+      setRoom(
+        serializeRoomForViewer(existingHostRoom, {
+          isHost: true,
+          participantToken: savedGuest.participantToken ?? null,
+        })
+      );
+      setRole("host");
+      return;
+    }
+
+    guestSessionRef.current = savedGuest;
+    if (savedGuest.draftedSnapshot?.status === "drafted") {
+      setRoom(savedGuest.draftedSnapshot);
+    }
+    setRole("guest");
   }, [roomCode]);
 
-  const fetchRoomState = useCallback(async () => {
-    if (!roomCode) return;
-    try {
-      const response = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}`, {
-        method: "GET",
-        headers: buildAuthHeaders(sessionRef.current),
-        cache: "no-store",
+  // ============================================================================
+  // HOST P2P SERVER: Opens PeerJS under `ssanta-v1-${roomCode}` on host's phone
+  // ============================================================================
+  useEffect(() => {
+    if (role !== "host" || !roomCode) return;
+
+    let cancelled = false;
+    let peer: Peer | null = null;
+    let wakeLock: { release: () => Promise<void> } | null = null;
+    let retryTimer: number | null = null;
+
+    const connections = hostConnectionsRef.current;
+
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && !document.hidden) {
+          wakeLock = await nav.wakeLock.request("screen");
+        }
+      } catch {
+        // Wake Lock is optional; ignore if unsupported or denied
+      }
+    };
+
+    const startHostPeer = async () => {
+      const { default: PeerCtor } = await import("peerjs");
+      if (cancelled) return;
+
+      const peerId = hostPeerIdForCode(roomCode);
+      const instance = new PeerCtor(peerId, { config: PEER_RTC_CONFIG });
+      peer = instance;
+
+      instance.on("open", () => {
+        if (cancelled) return;
+        setHostPeerOnline(true);
       });
 
-      if (response.status === 404) {
-        if (notFoundSinceRef.current === null) {
-          notFoundSinceRef.current = Date.now();
+      instance.on("connection", (conn: DataConnection) => {
+        if (cancelled) return;
+        connections.set(conn, {});
+
+        conn.on("open", () => {
+          if (cancelled) return;
+          const currentRoom = hostRoomRef.current;
+          if (!currentRoom) return;
+          const meta = connections.get(conn) ?? {};
+          const state = serializeRoomForViewer(currentRoom, {
+            isHost: false,
+            participantToken: meta.participantToken ?? null,
+          });
+          sendToGuest(conn, { type: "state", state });
+        });
+
+        conn.on("data", (raw: unknown) => {
+          const currentRoom = hostRoomRef.current;
+          if (!currentRoom || !raw || typeof raw !== "object") return;
+
+          const msg = raw as GuestMessage;
+          const meta = connections.get(conn) ?? {};
+
+          if (msg.type === "ping") {
+            sendToGuest(conn, { type: "pong" });
+            return;
+          }
+
+          if (msg.type === "hello") {
+            meta.participantToken = msg.participantToken;
+            connections.set(conn, meta);
+            const state = serializeRoomForViewer(currentRoom, {
+              isHost: false,
+              participantToken: msg.participantToken ?? null,
+            });
+            sendToGuest(conn, { type: "state", state });
+            return;
+          }
+
+          if (msg.type === "join") {
+            try {
+              const { room: nextRoom, participant } = addParticipantToRoom(currentRoom, {
+                name: msg.name,
+                isHost: false,
+              });
+              meta.participantToken = participant.token;
+              connections.set(conn, meta);
+
+              const guestState = serializeRoomForViewer(nextRoom, {
+                isHost: false,
+                participantToken: participant.token,
+              });
+              sendToGuest(conn, {
+                type: "joined",
+                participantId: participant.id,
+                participantToken: participant.token,
+                state: guestState,
+              });
+              broadcastFromHost(nextRoom);
+            } catch (err) {
+              sendToGuest(conn, {
+                type: "error",
+                message:
+                  err instanceof RoomEngineError
+                    ? err.message
+                    : "Could not join room.",
+              });
+            }
+          }
+        });
+
+        conn.on("close", () => {
+          connections.delete(conn);
+        });
+
+        conn.on("error", () => {
+          connections.delete(conn);
+        });
+      });
+
+      instance.on("disconnected", () => {
+        if (cancelled) return;
+        setHostPeerOnline(false);
+        if (!instance.destroyed) {
+          retryTimer = window.setTimeout(() => {
+            if (!cancelled && !instance.destroyed) {
+              instance.reconnect();
+            }
+          }, 1500);
         }
-        const elapsed = Date.now() - notFoundSinceRef.current;
-        if (elapsed >= NOT_FOUND_GRACE_MS) {
-          const data = (await response.json().catch(() => ({}))) as { error?: string };
-          setNotFoundError(data.error || "Room not found.");
-          setRoom(null);
+      });
+
+      instance.on("error", (err) => {
+        if (cancelled) return;
+        const errType = (err as { type?: string }).type;
+        // If host refreshed quickly and old peer ID hasn't expired on broker yet, retry smoothly
+        if (errType === "unavailable-id") {
+          setHostPeerOnline(false);
+          instance.destroy();
+          retryTimer = window.setTimeout(() => {
+            if (!cancelled) startHostPeer();
+          }, 2000);
+        } else if (errType === "network" || errType === "server-error") {
+          setHostPeerOnline(false);
         }
-        return;
-      }
-
-      if (!response.ok) {
-        const data = (await response.json().catch(() => ({}))) as { error?: string };
-        if (response.status === 503 || !roomLoadedRef.current) {
-          setServerError(data.error || "Unable to connect to the server. Please try again.");
-        }
-        return;
-      }
-
-      const data = (await response.json()) as RoomStateResponse;
-      notFoundSinceRef.current = null;
-      roomLoadedRef.current = true;
-      setNotFoundError(null);
-      setServerError(null);
-      setRoom(data);
-    } catch {
-      // Transient network hiccup on mobile — next poll will recover
-    }
-  }, [roomCode]);
-
-  // Initial fetch + smart polling while room is waiting
-  useEffect(() => {
-    if (!sessionReady || !roomCode) return;
-
-    fetchRoomState();
-
-    // Stop polling once drafted, timed out, or blocked by a server config error
-    if (room?.status === "drafted" || notFoundError || serverError) return;
-
-    const timer = window.setInterval(() => {
-      if (!document.hidden) {
-        fetchRoomState();
-      }
-    }, POLL_INTERVAL_MS);
+      });
+    };
 
     const handleVisibility = () => {
       if (!document.hidden) {
-        fetchRoomState();
+        requestWakeLock();
+        if (peer && peer.disconnected && !peer.destroyed) {
+          peer.reconnect();
+        }
       }
     };
 
+    requestWakeLock();
+    startHostPeer();
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
-      window.clearInterval(timer);
+      cancelled = true;
       document.removeEventListener("visibilitychange", handleVisibility);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (wakeLock) {
+        wakeLock.release().catch(() => {});
+      }
+      for (const conn of connections.keys()) {
+        try {
+          conn.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      connections.clear();
+      if (peer && !peer.destroyed) {
+        peer.destroy();
+      }
+      setHostPeerOnline(false);
     };
-  }, [sessionReady, roomCode, room?.status, notFoundError, serverError, fetchRoomState]);
+  }, [role, roomCode, broadcastFromHost, sendToGuest]);
 
-  const handleJoin = async (e: React.FormEvent) => {
+  // ============================================================================
+  // GUEST P2P CLIENT: Connects directly to host's phone with 60s grace retry
+  // ============================================================================
+  useEffect(() => {
+    if (role !== "guest" || !roomCode) return;
+    // If guest already received and saved their drafted Secret Santa card, no P2P needed!
+    if (guestSessionRef.current.draftedSnapshot?.status === "drafted") return;
+
+    let cancelled = false;
+    let peer: Peer | null = null;
+    let activeConn: DataConnection | null = null;
+    let retryTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let hasReceivedRoom = false;
+    const startedConnectingAt = Date.now();
+
+    const clearTimers = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (cancelled) return;
+      if (retryTimer !== null) return;
+
+      const elapsed = Date.now() - startedConnectingAt;
+      if (!hasReceivedRoom && elapsed >= CONNECT_GRACE_MS) {
+        setNotFoundError(
+          "Could not reach the host's phone. Make sure the host still has the QR screen open, then tap Try Again."
+        );
+        return;
+      }
+
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!cancelled) {
+          connectToHost();
+        }
+      }, RETRY_INTERVAL_MS);
+    };
+
+    const connectToHost = () => {
+      if (cancelled || !peer || peer.destroyed) return;
+      if (peer.disconnected) {
+        peer.reconnect();
+        scheduleReconnect();
+        return;
+      }
+
+      if (activeConn) {
+        try {
+          activeConn.close();
+        } catch {
+          // ignore
+        }
+        activeConn = null;
+      }
+
+      const conn = peer.connect(hostPeerIdForCode(roomCode), { reliable: true });
+      activeConn = conn;
+      guestConnRef.current = conn;
+
+      // Guard against stuck ICE negotiation
+      const openTimeout = window.setTimeout(() => {
+        if (!cancelled && !conn.open) {
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+          scheduleReconnect();
+        }
+      }, 6000);
+
+      conn.on("open", () => {
+        window.clearTimeout(openTimeout);
+        if (cancelled) return;
+        setGuestConnected(true);
+        setNotFoundError(null);
+
+        const hello: GuestMessage = {
+          type: "hello",
+          participantToken: guestSessionRef.current.participantToken,
+        };
+        conn.send(hello);
+
+        if (heartbeatTimer !== null) window.clearInterval(heartbeatTimer);
+        heartbeatTimer = window.setInterval(() => {
+          if (conn.open) {
+            try {
+              conn.send({ type: "ping" } satisfies GuestMessage);
+            } catch {
+              // ignore
+            }
+          }
+        }, HEARTBEAT_INTERVAL_MS);
+      });
+
+      conn.on("data", (raw: unknown) => {
+        if (cancelled || !raw || typeof raw !== "object") return;
+        const msg = raw as HostMessage;
+
+        if (msg.type === "pong") return;
+
+        if (msg.type === "error") {
+          setActionError(msg.message);
+          setIsJoining(false);
+          return;
+        }
+
+        if (msg.type === "joined") {
+          hasReceivedRoom = true;
+          const nextSession = saveGuestSession(roomCode, {
+            participantId: msg.participantId,
+            participantToken: msg.participantToken,
+          });
+          guestSessionRef.current = nextSession;
+          setActionError(null);
+          setNotFoundError(null);
+          setJoinName("");
+          setIsJoining(false);
+          setRoom(msg.state);
+          return;
+        }
+
+        if (msg.type === "state") {
+          hasReceivedRoom = true;
+          setNotFoundError(null);
+          setRoom(msg.state);
+
+          // Persist final Secret Santa card locally so guest keeps it even after host closes tab
+          if (msg.state.status === "drafted" && msg.state.assignedTarget) {
+            const nextSession = saveGuestSession(roomCode, {
+              draftedSnapshot: msg.state,
+            });
+            guestSessionRef.current = nextSession;
+          }
+        }
+      });
+
+      conn.on("close", () => {
+        window.clearTimeout(openTimeout);
+        if (cancelled) return;
+        setGuestConnected(false);
+        if (guestSessionRef.current.draftedSnapshot?.status === "drafted") return;
+        scheduleReconnect();
+      });
+
+      conn.on("error", () => {
+        window.clearTimeout(openTimeout);
+        if (cancelled) return;
+        setGuestConnected(false);
+        if (guestSessionRef.current.draftedSnapshot?.status === "drafted") return;
+        scheduleReconnect();
+      });
+    };
+
+    const startGuestPeer = async () => {
+      const { default: PeerCtor } = await import("peerjs");
+      if (cancelled) return;
+
+      const instance = new PeerCtor({ config: PEER_RTC_CONFIG });
+      peer = instance;
+
+      instance.on("open", () => {
+        if (!cancelled) connectToHost();
+      });
+
+      instance.on("disconnected", () => {
+        if (!cancelled) {
+          setGuestConnected(false);
+          scheduleReconnect();
+        }
+      });
+
+      instance.on("error", () => {
+        if (!cancelled) {
+          setGuestConnected(false);
+          scheduleReconnect();
+        }
+      });
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden && !cancelled) {
+        if (guestSessionRef.current.draftedSnapshot?.status === "drafted") return;
+        if (!activeConn || !activeConn.open) {
+          connectToHost();
+        }
+      }
+    };
+
+    startGuestPeer();
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", handleVisibility);
+      clearTimers();
+      if (activeConn) {
+        try {
+          activeConn.close();
+        } catch {
+          // ignore
+        }
+      }
+      guestConnRef.current = null;
+      if (peer && !peer.destroyed) {
+        peer.destroy();
+      }
+      setGuestConnected(false);
+    };
+  }, [role, roomCode, retryTrigger]);
+
+  // ============================================================================
+  // USER ACTIONS
+  // ============================================================================
+  const handleJoin = (e: React.FormEvent) => {
     e.preventDefault();
     setActionError(null);
 
@@ -139,160 +555,99 @@ export default function RoomPage() {
       return;
     }
 
+    // Host adding themselves directly on their own phone
+    if (role === "host" && hostRoomRef.current) {
+      try {
+        const { room: nextRoom, participant } = addParticipantToRoom(hostRoomRef.current, {
+          name: trimmed,
+          isHost: true,
+        });
+        const nextSession = saveGuestSession(roomCode, {
+          participantId: participant.id,
+          participantToken: participant.token,
+        });
+        hostGuestSessionRef.current = nextSession;
+        broadcastFromHost(nextRoom);
+        setJoinName("");
+        setShowHostSelfJoin(false);
+      } catch (err) {
+        setActionError(
+          err instanceof RoomEngineError ? err.message : "Could not join room."
+        );
+      }
+      return;
+    }
+
+    // Guest sending join request over P2P to Host's phone
+    const conn = guestConnRef.current;
+    if (!conn || !conn.open) {
+      setActionError("Reconnecting to host... please try again in a second.");
+      return;
+    }
+
     setIsJoining(true);
     try {
-      const response = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/join`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...buildAuthHeaders(sessionRef.current),
-        },
-        body: JSON.stringify({ name: trimmed }),
-      });
-
-      const data = (await response.json()) as {
-        participantId?: string;
-        participantToken?: string;
-        room?: RoomStateResponse;
-        error?: string;
-      };
-
-      if (!response.ok || !data.participantToken || !data.room) {
-        setActionError(data.error || "Could not join the room.");
-        setIsJoining(false);
-        return;
-      }
-
-      const nextSession = saveRoomSession(roomCode, {
-        participantId: data.participantId,
-        participantToken: data.participantToken,
-      });
-      sessionRef.current = nextSession;
-      setRoom(data.room);
-      setJoinName("");
-      setShowHostSelfJoin(false);
+      conn.send({ type: "join", name: trimmed } satisfies GuestMessage);
     } catch {
-      setActionError("Network error. Please try again.");
-    } finally {
+      setActionError("Connection interrupted. Please try again.");
       setIsJoining(false);
     }
   };
 
-  const handleRemoveParticipant = async (participantId: string) => {
+  const handleRemoveParticipant = (participantId: string) => {
+    if (role !== "host" || !hostRoomRef.current) return;
     setActionError(null);
-    setRemovingId(participantId);
     try {
-      const response = await fetch(
-        `/api/rooms/${encodeURIComponent(roomCode)}/participants/${encodeURIComponent(participantId)}`,
-        {
-          method: "DELETE",
-          headers: buildAuthHeaders(sessionRef.current),
-        }
-      );
-
-      const data = (await response.json()) as {
-        room?: RoomStateResponse;
-        error?: string;
-      };
-
-      if (!response.ok || !data.room) {
-        setActionError(data.error || "Could not remove participant.");
-        return;
-      }
-
-      // If host removed themselves, clear their participantToken locally
-      if (sessionRef.current.participantId === participantId) {
-        const nextSession = saveRoomSession(roomCode, {
+      const nextRoom = removeParticipantFromRoom(hostRoomRef.current, participantId);
+      if (hostGuestSessionRef.current.participantId === participantId) {
+        const nextSession = saveGuestSession(roomCode, {
           participantId: undefined,
           participantToken: undefined,
         });
-        sessionRef.current = nextSession;
+        hostGuestSessionRef.current = nextSession;
       }
-
-      setRoom(data.room);
-    } catch {
-      setActionError("Network error. Please try again.");
-    } finally {
-      setRemovingId(null);
+      broadcastFromHost(nextRoom);
+    } catch (err) {
+      setActionError(
+        err instanceof RoomEngineError ? err.message : "Could not remove participant."
+      );
     }
   };
 
-  const handleDraft = async () => {
+  const handleDraft = () => {
+    if (role !== "host" || !hostRoomRef.current) return;
     setActionError(null);
     setIsDrafting(true);
     try {
-      const response = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/draft`, {
-        method: "POST",
-        headers: buildAuthHeaders(sessionRef.current),
-      });
-
-      const data = (await response.json()) as {
-        room?: RoomStateResponse;
-        error?: string;
-      };
-
-      if (!response.ok || !data.room) {
-        setActionError(data.error || "Could not complete the draft.");
-        setIsDrafting(false);
-        return;
-      }
-
-      setRoom(data.room);
-    } catch {
-      setActionError("Network error. Please try again.");
+      const draftedRoom = draftLocalRoom(hostRoomRef.current);
+      broadcastFromHost(draftedRoom);
+    } catch (err) {
+      setActionError(
+        err instanceof RoomEngineError ? err.message : "Could not complete the draft."
+      );
     } finally {
       setIsDrafting(false);
     }
   };
 
-  // Server / storage configuration error state (e.g. Redis not connected on Vercel)
-  if (serverError && !room) {
-    return (
-      <section className="glass-card rounded-[32px] p-8 text-center flex flex-col items-center gap-5">
-        <div className="w-14 h-14 rounded-full bg-[#b91c2c]/25 border border-[#f87171]/35 flex items-center justify-center">
-          <Gift className="w-7 h-7 text-[#f3d58d]" />
-        </div>
-        <div className="space-y-1.5">
-          <h1 className="font-display text-2xl font-bold text-[#fdf8ee]">
-            Connection Error
-          </h1>
-          <p className="text-sm text-[#b6cfc2] leading-relaxed">{serverError}</p>
-        </div>
-        <div className="w-full flex flex-col gap-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              setServerError(null);
-              notFoundSinceRef.current = null;
-              fetchRoomState();
-            }}
-            className="btn-gold w-full min-h-[52px] rounded-2xl px-6 text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <span>Try Again</span>
-          </button>
-          <Link
-            href="/"
-            className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
-          >
-            <Home className="w-4 h-4" />
-            <span>Back to Home</span>
-          </Link>
-        </div>
-      </section>
-    );
-  }
-
-  // Loading state
-  if (!sessionReady || (!room && !notFoundError)) {
+  // Loading state (guest connecting to host's phone during 60s grace window)
+  if (role === "loading" || (!room && !notFoundError)) {
     return (
       <section className="glass-card rounded-[32px] p-10 flex flex-col items-center justify-center gap-4 text-center">
         <Loader2 className="w-8 h-8 text-[#f3d58d] animate-spin" />
-        <p className="text-sm text-[#c4d9ce]">Loading your Secret Santa room...</p>
+        <div className="space-y-1">
+          <p className="text-sm font-medium text-[#fdf8ee]">
+            Connecting to room {roomCode}...
+          </p>
+          <p className="text-xs text-[#9cb8aa]">
+            Make sure the host has the QR code open on their phone
+          </p>
+        </div>
       </section>
     );
   }
 
-  // Room not found state
+  // Room not found state (only shown after 60s of trying)
   if (notFoundError || !room) {
     return (
       <section className="glass-card rounded-[32px] p-8 text-center flex flex-col items-center gap-5">
@@ -303,17 +658,16 @@ export default function RoomPage() {
           <h1 className="font-display text-2xl font-bold text-[#fdf8ee]">
             Room Not Found
           </h1>
-          <p className="text-sm text-[#b6cfc2]">
-            {notFoundError || "This Secret Santa link may have expired."}
+          <p className="text-sm text-[#b6cfc2] leading-relaxed">
+            {notFoundError || "This Secret Santa room is no longer open."}
           </p>
         </div>
         <div className="w-full flex flex-col gap-2.5">
           <button
             type="button"
             onClick={() => {
-              notFoundSinceRef.current = null;
               setNotFoundError(null);
-              fetchRoomState();
+              setRetryTrigger((n) => n + 1);
             }}
             className="btn-gold w-full min-h-[52px] rounded-2xl px-6 text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
@@ -360,7 +714,7 @@ export default function RoomPage() {
             targetName={room.assignedTarget.name}
           />
 
-          <div className="flex flex-col items-center gap-2 pt-1">
+          <div className="flex flex-col items-center gap-2 pt-1 text-center">
             <p className="text-xs text-[#9cb8aa]">
               All {room.targetCount} names were matched privately.
             </p>
@@ -390,7 +744,7 @@ export default function RoomPage() {
               All Names Drafted!
             </h1>
             <p className="text-sm text-[#c4d9ce] leading-relaxed">
-              Every participant now sees a flipped card on their phone. Nobody got their own name and no name was given twice.
+              Every participant now sees a flipped card on their phone. Keep this screen open for a moment so everyone receives their card.
             </p>
           </div>
 
@@ -502,7 +856,7 @@ export default function RoomPage() {
                   <button
                     type="button"
                     onClick={() => handleRemoveParticipant(p.id)}
-                    disabled={removingId === p.id || isDrafting}
+                    disabled={isDrafting}
                     aria-label={`Remove ${p.name}`}
                     className="p-1.5 rounded-full text-[#9cb8aa] hover:text-[#ffb4b4] hover:bg-[#fdf8ee]/10 transition cursor-pointer shrink-0"
                   >
@@ -548,9 +902,19 @@ export default function RoomPage() {
     return (
       <section className="glass-card rounded-[32px] px-6 py-7 flex flex-col gap-5">
         <div className="text-center space-y-1.5">
-          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.2em] uppercase text-[#f3d58d]">
+          <div className="inline-flex items-center gap-2 text-[11px] font-semibold tracking-[0.2em] uppercase text-[#f3d58d]">
             <Users className="w-3.5 h-3.5" />
             <span>Room {room.code}</span>
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] tracking-normal normal-case border ${
+                hostPeerOnline
+                  ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-200"
+                  : "bg-[#f3d58d]/15 border-[#f3d58d]/35 text-[#f3d58d]"
+              }`}
+            >
+              <Wifi className="w-2.5 h-2.5" />
+              {hostPeerOnline ? "Live" : "Connecting"}
+            </span>
           </div>
           <h1 className="font-display text-3xl font-bold text-[#fdf8ee]">
             Scan to Join
@@ -597,7 +961,6 @@ export default function RoomPage() {
                   <button
                     type="button"
                     onClick={() => handleRemoveParticipant(p.id)}
-                    disabled={removingId === p.id}
                     aria-label={`Remove ${p.name}`}
                     className="p-0.5 rounded-full text-[#9cb8aa] hover:text-[#ffb4b4] transition cursor-pointer"
                   >
@@ -634,10 +997,9 @@ export default function RoomPage() {
               />
               <button
                 type="submit"
-                disabled={isJoining}
                 className="btn-festive rounded-xl px-4 text-xs font-semibold text-[#fdf8ee] cursor-pointer shrink-0"
               >
-                {isJoining ? "..." : "Join"}
+                Join
               </button>
             </form>
           )}
@@ -653,7 +1015,7 @@ export default function RoomPage() {
         )}
 
         <p className="text-[11px] text-center text-[#9cb8aa]">
-          You&apos;ll automatically move to the Draft page as soon as all {room.targetCount} people join.
+          Keep this screen open — you&apos;ll move to Draft automatically once all {room.targetCount} people join.
         </p>
       </section>
     );
@@ -719,7 +1081,11 @@ export default function RoomPage() {
 
         <div className="inline-flex items-center gap-2 text-xs text-[#9cb8aa]">
           <Loader2 className="w-3.5 h-3.5 animate-spin text-[#f3d58d]" />
-          <span>Waiting for host to draft...</span>
+          <span>
+            {guestConnected
+              ? "Waiting for host to draft..."
+              : "Reconnecting to host..."}
+          </span>
         </div>
       </section>
     );
@@ -742,26 +1108,13 @@ export default function RoomPage() {
             All {room.targetCount} spots in this Secret Santa have been taken.
           </p>
         </div>
-        <div className="w-full flex flex-col gap-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              notFoundSinceRef.current = null;
-              setNotFoundError(null);
-              fetchRoomState();
-            }}
-            className="btn-gold w-full min-h-[52px] rounded-2xl px-6 text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <span>Try Again</span>
-          </button>
-          <Link
-            href="/"
-            className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
-          >
-            <Home className="w-4 h-4" />
-            <span>Back to Home</span>
-          </Link>
-        </div>
+        <Link
+          href="/"
+          className="btn-festive w-full min-h-[52px] rounded-2xl px-6 text-sm font-semibold text-[#fdf8ee] flex items-center justify-center gap-2"
+        >
+          <Home className="w-4 h-4" />
+          <span>Back to Home</span>
+        </Link>
       </section>
     );
   }

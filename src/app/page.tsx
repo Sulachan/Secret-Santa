@@ -3,10 +3,13 @@
 import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Gift, Minus, Plus, QrCode, Users } from "lucide-react";
-import { saveRoomSession } from "@/lib/client-session";
-
-const MIN_PEOPLE = 2;
-const MAX_PEOPLE = 30;
+import { saveGuestSession, saveHostRoom } from "@/lib/client-session";
+import {
+  createLocalRoom,
+  MAX_PARTICIPANTS,
+  MIN_PARTICIPANTS,
+  RoomEngineError,
+} from "@/lib/room-engine";
 
 export default function HomePage() {
   const router = useRouter();
@@ -18,52 +21,41 @@ export default function HomePage() {
   const [error, setError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const sliderProgress = ((targetCount - MIN_PEOPLE) / (MAX_PEOPLE - MIN_PEOPLE)) * 100;
+  const sliderProgress =
+    ((targetCount - MIN_PARTICIPANTS) / (MAX_PARTICIPANTS - MIN_PARTICIPANTS)) * 100;
 
-  const handleCreateRoom = async (e: React.FormEvent) => {
+  const handleCreateRoom = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
     if (hostIsPlaying && !hostName.trim()) {
-      setError("Enter your name to join the draw, or switch off \"I'm participating\".");
+      setError('Enter your name to join the draw, or switch off "I\'m participating".');
       nameInputRef.current?.focus();
       return;
     }
 
     setIsCreating(true);
     try {
-      const response = await fetch("/api/rooms", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          targetCount,
-          hostName: hostIsPlaying ? hostName.trim() : undefined,
-        }),
+      const { room, hostParticipant } = createLocalRoom({
+        targetCount,
+        hostName: hostIsPlaying ? hostName.trim() : undefined,
       });
 
-      const data = (await response.json()) as {
-        code?: string;
-        hostToken?: string;
-        participantId?: string | null;
-        participantToken?: string | null;
-        error?: string;
-      };
-
-      if (!response.ok || !data.code || !data.hostToken) {
-        setError(data.error || "Could not create room. Please try again.");
-        setIsCreating(false);
-        return;
+      saveHostRoom(room);
+      if (hostParticipant) {
+        saveGuestSession(room.code, {
+          participantId: hostParticipant.id,
+          participantToken: hostParticipant.token,
+        });
       }
 
-      saveRoomSession(data.code, {
-        hostToken: data.hostToken,
-        participantId: data.participantId ?? undefined,
-        participantToken: data.participantToken ?? undefined,
-      });
-
-      router.push(`/room/${data.code}`);
-    } catch {
-      setError("Network error. Please check your connection and try again.");
+      router.push(`/room/${room.code}`);
+    } catch (err) {
+      setError(
+        err instanceof RoomEngineError
+          ? err.message
+          : "Could not create room. Please try again."
+      );
       setIsCreating(false);
     }
   };
@@ -140,12 +132,12 @@ export default function HomePage() {
             </p>
           </div>
 
-          {/* Big animated count display with fine-tune controls */}
+          {/* Big count display with fine-tune controls */}
           <div className="flex items-center justify-center gap-5 pt-1">
             <button
               type="button"
-              onClick={() => setTargetCount((c) => Math.max(MIN_PEOPLE, c - 1))}
-              disabled={targetCount <= MIN_PEOPLE}
+              onClick={() => setTargetCount((c) => Math.max(MIN_PARTICIPANTS, c - 1))}
+              disabled={targetCount <= MIN_PARTICIPANTS}
               aria-label="Decrease number of participants"
               className="w-11 h-11 rounded-full bg-[#fdf8ee]/10 border border-[#f3d58d]/25 flex items-center justify-center text-[#fdf8ee] active:scale-95 disabled:opacity-35 transition cursor-pointer"
             >
@@ -163,8 +155,8 @@ export default function HomePage() {
 
             <button
               type="button"
-              onClick={() => setTargetCount((c) => Math.min(MAX_PEOPLE, c + 1))}
-              disabled={targetCount >= MAX_PEOPLE}
+              onClick={() => setTargetCount((c) => Math.min(MAX_PARTICIPANTS, c + 1))}
+              disabled={targetCount >= MAX_PARTICIPANTS}
               aria-label="Increase number of participants"
               className="w-11 h-11 rounded-full bg-[#fdf8ee]/10 border border-[#f3d58d]/25 flex items-center justify-center text-[#fdf8ee] active:scale-95 disabled:opacity-35 transition cursor-pointer"
             >
@@ -177,8 +169,8 @@ export default function HomePage() {
             <input
               id="participant-slider"
               type="range"
-              min={MIN_PEOPLE}
-              max={MAX_PEOPLE}
+              min={MIN_PARTICIPANTS}
+              max={MAX_PARTICIPANTS}
               step={1}
               value={targetCount}
               onChange={(e) => setTargetCount(Number(e.target.value))}
@@ -188,10 +180,10 @@ export default function HomePage() {
               }}
             />
             <div className="flex justify-between text-[11px] font-medium text-[#9cb8aa] mt-2 px-0.5 tabular-nums">
-              <span>{MIN_PEOPLE}</span>
+              <span>{MIN_PARTICIPANTS}</span>
               <span>10</span>
               <span>20</span>
-              <span>{MAX_PEOPLE}</span>
+              <span>{MAX_PARTICIPANTS}</span>
             </div>
           </div>
         </div>

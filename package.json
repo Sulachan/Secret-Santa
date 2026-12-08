@@ -10,10 +10,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@upstash/redis": "^1.34.3",
-    "ioredis": "^6.1.1",
     "lucide-react": "^0.475.0",
     "next": "^15.2.4",
+    "peerjs": "^1.5.5",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
