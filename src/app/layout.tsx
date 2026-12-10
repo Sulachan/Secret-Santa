@@ -16,9 +16,8 @@ const jakarta = Plus_Jakarta_Sans({
 });
 
 export const metadata: Metadata = {
-  title: "Secret Santa — Festive Gift Exchange",
-  description:
-    "Organize a Secret Santa right from your phone. Scan the QR code, join with your name, and tap your card to reveal your festive match.",
+  title: "Secret Santa",
+  description: "Tap your Secret Santa card to reveal who you are giving a gift to.",
 };
 
 export const viewport: Viewport = {

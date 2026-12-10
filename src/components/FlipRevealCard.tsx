@@ -37,7 +37,7 @@ export function FlipRevealCard({ participantName, targetName }: FlipRevealCardPr
           {/* FRONT FACE: Initially visible (face-down / hidden Secret Santa card) */}
           <div
             aria-hidden={isFlipped}
-            className="flip-face rounded-[28px] overflow-hidden border-2 border-[#f3d58d]/50 bg-gradient-to-b from-[#9f1928] via-[#7c1220] to-[#4e0b15] shadow-[0_26px_60px_-12px_rgba(0,0,0,0.75)] flex flex-col items-center justify-between p-6 text-center"
+            className="flip-face flip-face-front rounded-[28px] overflow-hidden border-2 border-[#f3d58d]/50 bg-gradient-to-b from-[#9f1928] via-[#7c1220] to-[#4e0b15] shadow-[0_26px_60px_-12px_rgba(0,0,0,0.75)] flex flex-col items-center justify-between p-6 text-center"
           >
             {/* Subtle festive inner frame */}
             <div
@@ -56,15 +56,15 @@ export function FlipRevealCard({ participantName, targetName }: FlipRevealCardPr
               <Sparkles className="w-3.5 h-3.5" />
             </div>
 
-            {/* Center golden wax-seal gift medallion */}
+            {/* Center golden wax-seal gift medallion (no transform animation inside 3D face so Safari never detaches its compositing layer) */}
             <div className="relative z-10 flex flex-col items-center gap-4 my-auto">
-              <div className="animate-float-slow w-24 h-24 rounded-full bg-gradient-to-br from-[#fae29c] via-[#d9a848] to-[#9b6d1e] p-[3px] shadow-[0_12px_30px_rgba(0,0,0,0.45)] group-active:scale-95 transition-transform">
+              <div className="w-24 h-24 rounded-full bg-gradient-to-br from-[#fae29c] via-[#d9a848] to-[#9b6d1e] p-[3px] shadow-[0_12px_30px_rgba(0,0,0,0.45)]">
                 <div className="w-full h-full rounded-full bg-gradient-to-b from-[#b72032] to-[#7c1220] flex items-center justify-center border border-[#fae29c]/60">
                   <Gift className="w-11 h-11 text-[#fae29c]" strokeWidth={1.7} />
                 </div>
               </div>
               <div className="space-y-1">
-                <p className="font-display text-2xl font-semibold text-[#fdf8ee] tracking-tight">
+                <p className="font-display text-2xl font-semibold text-[#fdf8ee] tracking-tight break-words max-w-[240px]">
                   For {participantName}
                 </p>
                 <p className="text-sm text-[#f7dca2]/85">
@@ -100,7 +100,7 @@ export function FlipRevealCard({ participantName, targetName }: FlipRevealCardPr
             <div className="relative z-10 pt-2 flex flex-col items-center gap-1">
               <span className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-[0.2em] uppercase text-[#a31626]">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>North Pole Dispatch</span>
+                <span>Secret Santa</span>
                 <Sparkles className="w-3.5 h-3.5" />
               </span>
             </div>
